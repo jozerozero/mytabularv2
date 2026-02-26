@@ -7,6 +7,18 @@ def str2bool(value):
     return value.lower() == "true"
 
 
+def feature_group_type(value):
+    """Parse feature grouping mode from CLI."""
+    normalized = value.lower()
+    if normalized in {"true", "same"}:
+        return "same"
+    if normalized in {"false", "none", "off"}:
+        return False
+    if normalized == "valid":
+        return "valid"
+    raise argparse.ArgumentTypeError("col_feature_group must be one of: true/false/same/valid")
+
+
 def train_size_type(value):
     """Custom type function to handle both int and float train sizes."""
     value = float(value)
@@ -78,7 +90,40 @@ def build_parser():
         help="The number of steps over which we warm up. Only used when warmup_proportion is set to -1",
     )
     parser.add_argument("--gradient_clipping", type=float, default=1.0, help="If > 0, clip gradients.")
-    parser.add_argument("--weight_decay", type=float, default=0, help="Weight decay / L2 regularization penalty")
+    parser.add_argument(
+        "--optimizer",
+        type=str,
+        default="muon",
+        choices=["muon", "adamw"],
+        help="Optimizer type",
+    )
+    parser.add_argument(
+        "--weight_decay",
+        type=float,
+        default=0.01,
+        help="Weight decay strength. With Muon, this is cautious by default.",
+    )
+    parser.add_argument(
+        "--cautious_weight_decay",
+        default=True,
+        type=str2bool,
+        help="Apply weight decay only where update and parameter share the same sign.",
+    )
+    parser.add_argument("--muon_momentum", type=float, default=0.95, help="Momentum used by Muon")
+    parser.add_argument("--muon_nesterov", default=True, type=str2bool, help="Whether Muon uses Nesterov momentum")
+    parser.add_argument(
+        "--muon_ns_steps",
+        type=int,
+        default=5,
+        help="Newton-Schulz iterations for Muon matrix orthogonalization",
+    )
+    parser.add_argument(
+        "--muon_lr_factor",
+        type=float,
+        default=0.2,
+        help="Per-matrix LR multiplier factor in Muon: factor * sqrt(max(shape))",
+    )
+    parser.add_argument("--muon_eps", type=float, default=1e-7, help="Numerical epsilon for Muon")
     parser.add_argument(
         "--cosine_num_cycles",
         type=int,
@@ -178,8 +223,32 @@ def build_parser():
     # Column Embedding Config
     parser.add_argument("--embed_dim", type=int, default=128, help="Base embedding dimension")
     parser.add_argument("--col_num_blocks", type=int, default=3, help="Number of blocks in column embedder")
-    parser.add_argument("--col_nhead", type=int, default=4, help="Number of attention heads in column embedder")
+    parser.add_argument("--col_nhead", type=int, default=8, help="Number of attention heads in column embedder")
     parser.add_argument("--col_num_inds", type=int, default=128, help="Number of inducing points in column embedder")
+    parser.add_argument(
+        "--col_feature_group",
+        type=feature_group_type,
+        default="same",
+        help="Feature grouping mode for column embedder: false/same/valid",
+    )
+    parser.add_argument(
+        "--col_feature_group_size",
+        type=int,
+        default=3,
+        help="Number of columns per feature group when col_feature_group is enabled",
+    )
+    parser.add_argument(
+        "--col_target_aware",
+        default=True,
+        type=str2bool,
+        help="Whether to add target-aware embedding in column embedder",
+    )
+    parser.add_argument(
+        "--col_ssmax",
+        type=str,
+        default="qassmax-mlp-elementwise",
+        help="SSMax variant in column embedder",
+    )
     parser.add_argument("--freeze_col", default=False, type=str2bool, help="Whether to freeze the column embedder")
 
     # Row Interaction Config
@@ -191,7 +260,13 @@ def build_parser():
 
     # ICL Config
     parser.add_argument("--icl_num_blocks", type=int, default=12, help="Number of transformer blocks in ICL predictor")
-    parser.add_argument("--icl_nhead", type=int, default=4, help="Number of attention heads in ICL predictor")
+    parser.add_argument("--icl_nhead", type=int, default=8, help="Number of attention heads in ICL predictor")
+    parser.add_argument(
+        "--icl_ssmax",
+        type=str,
+        default="qassmax-mlp-elementwise",
+        help="SSMax variant in ICL predictor",
+    )
     parser.add_argument("--freeze_icl", default=False, type=str2bool, help="Whether to freeze the ICL predictor")
 
     # Shared Architecture Config
@@ -200,6 +275,13 @@ def build_parser():
     parser.add_argument("--activation", type=str, default="gelu", help="Activation function type")
     parser.add_argument(
         "--norm_first", default=True, type=str2bool, help="If True, use pre-norm transformer architecture"
+    )
+    parser.add_argument("--bias_free_ln", default=False, type=str2bool, help="If True, remove LayerNorm bias terms")
+    parser.add_argument(
+        "--recompute",
+        default=False,
+        type=str2bool,
+        help="If True, use gradient checkpointing inside model blocks",
     )
 
     ###########################################################################

@@ -231,7 +231,8 @@ class ColEmbedding(nn.Module):
         if mode == "same":
             # Group through circular permutation
             idxs = torch.arange(H, dtype=torch.long, device=X.device)
-            X = torch.stack([X[:, :, (idxs + 2**i) % H] for i in range(size)], dim=-1)
+            # Paper pattern: shifts are (2^l - 1), giving (0, 1, 3) for group_size=3.
+            X = torch.stack([X[:, :, (idxs + (2**i - 1)) % H] for i in range(size)], dim=-1)
         else:
             # Group through padding and reshaping
             x_pad_cols = (size - H % size) % size

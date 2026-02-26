@@ -24,6 +24,7 @@ import wandb
 from tabicl import TabICL
 from tabicl.prior.dataset import PriorDataset
 from tabicl.prior.genload import LoadPriorDataset
+from tabicl.train.muon import Muon
 from tabicl.train.optim import get_scheduler
 from tabicl.train.train_config import build_parser
 
@@ -174,16 +175,23 @@ class Trainer:
             "col_num_blocks": self.config.col_num_blocks,
             "col_nhead": self.config.col_nhead,
             "col_num_inds": self.config.col_num_inds,
+            "col_feature_group": self.config.col_feature_group,
+            "col_feature_group_size": self.config.col_feature_group_size,
+            "col_target_aware": self.config.col_target_aware,
+            "col_ssmax": self.config.col_ssmax,
             "row_num_blocks": self.config.row_num_blocks,
             "row_nhead": self.config.row_nhead,
             "row_num_cls": self.config.row_num_cls,
             "row_rope_base": self.config.row_rope_base,
             "icl_num_blocks": self.config.icl_num_blocks,
             "icl_nhead": self.config.icl_nhead,
+            "icl_ssmax": self.config.icl_ssmax,
             "ff_factor": self.config.ff_factor,
             "dropout": self.config.dropout,
             "activation": self.config.activation,
             "norm_first": self.config.norm_first,
+            "bias_free_ln": self.config.bias_free_ln,
+            "recompute": self.config.recompute,
         }
 
         model = TabICL(**self.model_config)
@@ -274,9 +282,24 @@ class Trainer:
     def configure_optimizer(self):
         """Configure optimizer and scheduler."""
 
-        self.optimizer = optim.AdamW(
-            params=self.raw_model.parameters(), lr=self.config.lr, weight_decay=self.config.weight_decay
-        )
+        if self.config.optimizer == "muon":
+            self.optimizer = Muon(
+                params=self.raw_model.parameters(),
+                lr=self.config.lr,
+                momentum=self.config.muon_momentum,
+                nesterov=self.config.muon_nesterov,
+                weight_decay=self.config.weight_decay,
+                cautious_weight_decay=self.config.cautious_weight_decay,
+                ns_steps=self.config.muon_ns_steps,
+                lr_factor=self.config.muon_lr_factor,
+                eps=self.config.muon_eps,
+            )
+        elif self.config.optimizer == "adamw":
+            self.optimizer = optim.AdamW(
+                params=self.raw_model.parameters(), lr=self.config.lr, weight_decay=self.config.weight_decay
+            )
+        else:
+            raise ValueError(f"Unsupported optimizer: {self.config.optimizer}")
         self.scheduler = get_scheduler(config=self.config, optimizer=self.optimizer)
 
     def configure_amp(self):
@@ -403,6 +426,33 @@ class Trainer:
                 except Exception as e:
                     print(f"Error removing checkpoint {ckpt_path}: {e}")
 
+    @staticmethod
+    def compute_module_grad_norm(module: nn.Module) -> float:
+        """Compute L2 gradient norm of a module."""
+        grads = [param.grad for param in module.parameters() if param.grad is not None]
+        if not grads:
+            return 0.0
+
+        total_norm = torch.zeros(1, device=grads[0].device, dtype=torch.float32)
+        for grad in grads:
+            grad_norm = grad.detach().float().norm(2)
+            total_norm += grad_norm.pow(2)
+
+        return total_norm.sqrt().item()
+
+    @staticmethod
+    def format_metrics_for_log(metrics: dict[str, float]) -> dict[str, float | str]:
+        """Format metrics for console/log readability."""
+        formatted = {}
+        for key, value in metrics.items():
+            if key == "lr" and isinstance(value, (float, int)):
+                formatted[key] = f"{float(value):.3e}"
+            elif isinstance(value, float):
+                formatted[key] = round(value, 3)
+            else:
+                formatted[key] = value
+        return formatted
+
     @ddp_cleanup
     def train(self):
         """Main training loop.
@@ -436,8 +486,8 @@ class Trainer:
                 # Add timing information to results
                 results.update({"prior_time": prior_time, "train_time": train_time})
 
-                # Update progress bar with rounded values for cleaner display
-                step_progress.set_postfix(**{k: round(v, 3) if isinstance(v, float) else v for k, v in results.items()})
+                # Update progress bar with readable values for cleaner display
+                step_progress.set_postfix(**self.format_metrics_for_log(results))
 
                 # Save checkpoints
                 is_temp_save = self.curr_step % self.config.save_temp_every == 0
@@ -453,8 +503,6 @@ class Trainer:
 
             # Logging to Weights & Biases
             if self.wandb_run is not None:
-                # Add learning rate to results
-                results["lr"] = self.scheduler.get_last_lr()[0]
                 wandb.log(results, step=self.curr_step)
 
     def validate_micro_batch(self, micro_seq_len, micro_train_size):
@@ -577,7 +625,9 @@ class Trainer:
             self.model.require_backward_grad_sync = micro_batch_idx == num_micro_batches - 1
 
         with self.amp_ctx:
-            pred = self.model(micro_X, y_train, micro_d)  # (B, test_size, max_classes)
+            # Feature grouping uses padded columns directly and does not support per-table feature counts d.
+            model_d = None if self.raw_model.col_feature_group else micro_d
+            pred = self.model(micro_X, y_train, model_d)  # (B, test_size, max_classes)
             pred = pred.flatten(end_dim=-2)
             true = y_test.long().flatten()
             loss = F.cross_entropy(pred, true)
@@ -652,9 +702,13 @@ class Trainer:
                 f"Please check configuration to reduce memory consumption."
             )
 
+        self.scaler.unscale_(self.optimizer)
+        results["col_embedder_gradnorm"] = self.compute_module_grad_norm(self.raw_model.col_embedder)
+        results["row_interactor_gradnorm"] = self.compute_module_grad_norm(self.raw_model.row_interactor)
+        results["icl_predictor_gradnorm"] = self.compute_module_grad_norm(self.raw_model.icl_predictor)
+
         # Clip the gradient
         if self.config.gradient_clipping > 0:
-            self.scaler.unscale_(self.optimizer)
             nn.utils.clip_grad_norm_(self.model.parameters(), self.config.gradient_clipping)
 
         # Update parameters
@@ -664,6 +718,7 @@ class Trainer:
         # Update the learning rate
         self.optimizer.zero_grad(set_to_none=True)
         self.scheduler.step()
+        results["lr"] = self.scheduler.get_last_lr()[0]
 
         return results
 
